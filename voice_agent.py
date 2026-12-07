@@ -1334,8 +1334,35 @@ def _msgbox(body, title, flags, timeout_ms):
         return user32.MessageBoxW(None, body, title, flags)
 
 
+def ask_choice(title, body, level="caution", timeout=60, yes="예, 실행", no="아니오", chip=""):
+    """음성 비서 전용 확인 카드로 예/아니오를 물음. 'yes' / 'no' / 'timeout' 반환.
+    화면 효과가 꺼져 있거나 못 쓰면 None (그때는 부르는 쪽이 Windows 기본 팝업으로 대신 물음)."""
+    if OV is not None and OV.available and SETTINGS["show_overlay"]:
+        try:
+            return OV.ask(title, body, level=level, timeout=timeout, yes=yes, no=no, chip=chip)
+        except Exception as e:
+            log.info(f"ASK_CARD_ERROR | {type(e).__name__}: {e}")
+    return None
+
+
 def confirm_popup(body, level, title=None):
-    """(승인 여부, 거절 이유)"""
+    """(승인 여부, 거절 이유). 먼저 전용 카드로 묻고, 못 쓰면 Windows 기본 팝업으로 물음."""
+    t0 = time.time()
+    card_title = (title or "실행해도 될까요?")
+    chip = ""
+    if card_title.startswith("["):                       # "[주의] 실행해도 될까요?" → 등급 표시 + 제목
+        chip, _, card_title = card_title[1:].partition("] ")
+    card_body = body[len("다음 동작을 실행할까요?"):].lstrip("\n") if body.startswith("다음 동작을 실행할까요?") else body
+    ans = ask_choice(card_title, card_body, level, SETTINGS["confirm_timeout_seconds"], chip=chip or LEVEL_KO[level])
+    if ans is not None:
+        elapsed = time.time() - t0
+        if ans == "timeout":
+            return False, "시간 초과(자동 거절)"
+        if ans != "yes":
+            return False, "사용자 거절"
+        if elapsed < SETTINGS["min_approve_seconds"]:
+            return False, f"확인창이 뜨자마자({elapsed:.1f}초) '예'가 눌려 실수로 보고 취소"
+        return True, ""
     MB_YESNO, MB_DEFBUTTON2 = 0x4, 0x100
     MB_ICONWARNING, MB_ICONERROR = 0x30, 0x10
     MB_TOPMOST, MB_SETFOREGROUND = 0x40000, 0x10000
@@ -1357,7 +1384,7 @@ def confirm_popup(body, level, title=None):
 
 
 def ask_approval(body, level, title=None):
-    ui("show_waiting", "확인이 필요해요", "팝업에서 '예' 또는 '아니오'를 골라 주세요")
+    ui("show_waiting", "확인이 필요해요", "화면의 카드에서 '예' 또는 '아니오'를 골라 주세요")
     chime("ask")
     ok, why = confirm_popup(body, level, title)
     if ok and level == "danger":   # 위험 단계는 한 번 더 확인
@@ -2006,6 +2033,22 @@ def on_quit(icon, item):
 def ask_autostart_first_time():
     """처음 실행했을 때 한 번만: 컴퓨터를 켤 때 자동 실행할지 물어봄. (예/아니오 모두 트레이 메뉴에서 나중에 바꿀 수 있음)"""
     MB_YESNO, MB_ICONQUESTION, MB_TOPMOST, MB_SETFOREGROUND = 0x4, 0x20, 0x40000, 0x10000
+    ans = ask_choice("컴퓨터를 켤 때 자동으로 켜 둘까요?",
+                     "· '예' : 켜질 때 알아서 실행됩니다 (화면 오른쪽 아래 트레이에 아이콘이 생김)\n"
+                     "· '아니오' : 필요할 때만 직접 실행합니다\n\n"
+                     "나중에 트레이 아이콘 우클릭 > 'Windows 시작 시 자동 실행'에서 언제든 바꿀 수 있습니다.",
+                     "info", 120, yes="예, 자동 실행", no="아니오", chip="처음 한 번")
+    if ans is not None:
+        if ans == "timeout":      # 답이 없으면 다음 실행 때 다시 물어봄
+            return
+        try:
+            if ans == "yes":
+                autostart.set_enabled(True)
+            log.info(f"AUTOSTART | 첫 실행 질문(카드) | {'예' if ans == 'yes' else '아니오'}")
+        except Exception as e:
+            log.info(f"AUTOSTART_ERROR | {type(e).__name__}: {e}")
+        save_setting("autostart_prompted", True)
+        return
     ret = _msgbox("컴퓨터를 켤 때 이 프로그램이 자동으로 켜지게 할까요?\n\n"
                   "· '예' : 켜질 때 알아서 실행됩니다 (화면 오른쪽 아래 트레이에 아이콘이 생김)\n"
                   "· '아니오' : 필요할 때만 직접 실행합니다\n\n"

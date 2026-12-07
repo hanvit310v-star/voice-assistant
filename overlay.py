@@ -33,10 +33,13 @@ PILL_W, PILL_H = 560, 142     # 듣는 중 카드 크기
 BOTTOM_GAP = 8                # 작업표시줄과 캔버스 사이 간격
 BAR_COUNT = 36                # 파형 막대 개수
 BAR_W, BAR_GAP, BAR_MAX = 4, 4, 38
+ASK_W = 600                   # 확인 카드(예/아니오) 너비
+CH_ASK = 700                  # 확인 카드가 그려지는 투명 캔버스 높이
 TOAST_W = 600                 # 결과 카드(알림) 최대 너비
 TOPMOST_EVERY = 0.35          # 다른 창에 묻히지 않게 '맨 위'를 다시 확인하는 간격(초)
 # 글꼴 후보 (앞에 있는 것부터 찾음). 글꼴을 바꾸려면 파일 이름을 맨 앞에 넣으세요. (일반, 굵게)
 FONT_CANDIDATES = [
+    ("Pretendard-Medium.otf", "Pretendard-Bold.otf"),           # Pretendard (기본): 가독성 좋은 현대적 고딕
     ("NotoSansKR-Medium.ttf", "NotoSansKR-Bold.ttf"),          # Noto Sans KR: 또렷하고 깔끔한 고딕 (기본)
     ("AppleSDGothicNeoM.ttf", "AppleSDGothicNeoB.ttf"),        # Apple SD Gothic Neo (직접 설치한 경우)
     ("malgun.ttf", "malgunbd.ttf"), ("NanumGothic.ttf", "NanumGothicBold.ttf"),   # 마지막 보험: 맑은 고딕·나눔고딕
@@ -171,9 +174,11 @@ def monitor_info():
 class LayeredWindow:
     """그림(BGRA)을 올릴 수 있는 투명 창. 클릭이 통과하고 포커스를 가져가지 않는다."""
 
-    def __init__(self, w, h):
+    def __init__(self, w, h, clickable=False):
         self.w, self.h = int(w), int(h)
-        ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        if not clickable:
+            ex |= WS_EX_TRANSPARENT          # 클릭이 뒤의 창으로 통과 (clickable이면 카드 위 클릭을 이 창이 받음)
         self.hwnd = user32.CreateWindowExW(ex, "Static", "", WS_POPUP, 0, 0, self.w, self.h, None, None, None, None)
         if not self.hwnd:
             raise OSError("오버레이 창을 만들지 못했습니다")
@@ -254,6 +259,7 @@ class Overlay:
         self._stop = False
         self._thread = None
         self._ready = threading.Event()
+        self._ask = None
         self._fonts = {}
         self._bases = {}
         self._font_path, self._font_bold = self._find_fonts()
@@ -314,6 +320,22 @@ class Overlay:
         self.toast_until = time.time() + (seconds or min(11.0, 2.5 + len(text) * 0.06))
         self.mode = "toast"
 
+    def ask(self, title, body, level="caution", timeout=60, yes="예, 실행", no="아니오", chip=""):
+        """전용 확인 카드로 예/아니오를 물음 (어느 스레드에서 불러도 됨, 고를 때까지 기다림).
+        반환: 'yes' / 'no' / 'timeout'. 화면 효과를 못 쓰면 None (부르는 쪽이 다른 방법으로 대신 물어야 함).
+        기본 선택은 '아니오'이고, Esc도 '아니오'. 마우스로 버튼을 눌러 고른다."""
+        if not self.available:
+            return None
+        req = {"title": title, "body": str(body), "level": level, "timeout": float(timeout), "yes": yes, "no": no,
+               "chip": chip, "t0": time.time(), "result": None, "ev": threading.Event(), "hover": None,
+               "press": None, "was_down": None, "esc_was": None}
+        self._ask = req
+        req["ev"].wait(timeout + 5)
+        if req["result"] is None:
+            req["result"] = "timeout" if self.available else None
+        self._ask = None
+        return req["result"]
+
     def end_activity(self):
         """작업이 끝났을 때: 결과 카드(toast)는 남기고 나머지는 숨김."""
         if self.mode in ("listening", "recognizing", "thinking", "working", "waiting"):
@@ -369,7 +391,7 @@ class Overlay:
 
     def _base(self, pw, ph, cw, ch, f):
         """그림자+카드 바탕. 3배 크게 그려 부드럽게 줄인 뒤 저장(크기가 같으면 재사용)."""
-        key = (pw, ph, cw, round(f, 3))
+        key = (pw, ph, cw, ch, round(f, 3))
         if key in self._bases:
             return self._bases[key]
         if len(self._bases) > 12:
@@ -470,6 +492,147 @@ class Overlay:
             ty += 28 * f
         return img
 
+    def _ask_accent(self, req):
+        return {"danger": COLORS["error"], "caution": COLORS["wait"]}.get(req["level"], COLORS["info"])
+
+    def _ask_build(self, req, cw, ch, f):
+        """확인 카드의 안 변하는 부분(바탕·제목·본문)과 버튼 그림을 만들어 req에 저장."""
+        accent = self._ask_accent(req)
+        body_font, bold_font = self._font(15, False, f), self._font(15, True, f)
+        maxw = (ASK_W - 60) * f
+        rows, blank = [], True
+        for raw in req["body"].split(chr(10)):
+            line = raw.strip()
+            if not line:
+                if not blank:
+                    rows.append(("", body_font, None, 8, 0))
+                blank = True
+                continue
+            blank = False
+            if line.startswith("- ["):
+                font, color, lh = bold_font, COLORS["text"], 23
+            elif line.startswith(("이유", "되돌리기", "내가 한 말", "인식 신뢰도", "입력할 창", "※", "(")):
+                font, color, lh = body_font, (150, 158, 172, 255), 21
+            else:
+                font, color, lh = body_font, (205, 212, 224, 255), 22
+            ind = 16 if raw.startswith("  ") else 0
+            for w in self._wrap(line, font, maxw - ind * f):
+                rows.append((w, font, color, lh, ind))
+        while rows and rows[-1][0] == "":
+            rows.pop()
+        if len(rows) > 15:
+            rows = rows[:15]
+            rows[-1] = (rows[-1][0].rstrip() + " …",) + rows[-1][1:]
+        body_h = sum(r[3] for r in rows)
+        ph = int(24 + 40 + 12 + body_h + 18 + 4 + 8 + 16 + 16 + 46 + 22)
+        base, rect = self._base(ASK_W, ph, cw, ch, f)
+        img = base.copy()
+        d = ImageDraw.Draw(img, "RGBA")
+        x0, y0 = rect[0], rect[1]
+        # 머리: 아이콘 + 제목 + (등급 표시)
+        size = 40 * f
+
+        def icon(dd, ss):
+            k = f * ss
+            c, r = size * ss / 2, 16 * k
+            dd.ellipse((c - r, c - r, c + r, c + r), fill=(*accent, 255))
+            dark = (30, 20, 8, 255)
+            dd.line([(c, c - 7 * k), (c, c + 1.5 * k)], fill=dark, width=int(3 * k))
+            dd.ellipse((c - 1.8 * k, c + 5 * k, c + 1.8 * k, c + 8.6 * k), fill=dark)
+        img.alpha_composite(self._layer(size, size, icon), (int(x0 + 24 * f), int(y0 + 24 * f)))
+        tf = self._font(20, True, f)
+        d.text((x0 + 76 * f, y0 + 44 * f), req["title"], font=tf, fill=COLORS["text"], anchor="lm")
+        if req.get("chip"):
+            cf = self._font(13, True, f)
+            tw = cf.getlength(req["chip"])
+            cx1 = x0 + (ASK_W - 24) * f
+            cx0 = cx1 - tw - 22 * f
+
+            def chip(dd, ss, w=cx1 - cx0, h=26 * f):
+                dd.rounded_rectangle((0, 0, w * ss, h * ss), h * ss / 2, fill=(*accent, 255))
+            img.alpha_composite(self._layer(cx1 - cx0, 26 * f, chip), (int(cx0), int(y0 + 31 * f)))
+            d.text(((cx0 + cx1) / 2, y0 + 44 * f), req["chip"], font=cf, fill=(30, 20, 8, 255), anchor="mm")
+        # 본문
+        ty = y0 + (24 + 40 + 12) * f
+        for text, font, color, lh, ind in rows:
+            if text:
+                d.text((x0 + (28 + ind) * f, ty), text, font=font, fill=color, anchor="lt")
+            ty += lh * f
+        # 버튼 (왼쪽 '아니오'가 기본·강조, 오른쪽 '예'는 테두리만 → 실수로 누르기 어렵게)
+        by0 = y0 + (ph - 22 - 46) * f
+        bw, bh = (ASK_W - 56 - 12) / 2 * f, 46 * f
+        nx0 = x0 + 28 * f
+        yx0 = nx0 + bw + 12 * f
+        bfont = self._font(16, True, f)
+        sprites = {}
+        for name, label, left in (("no", req["no"], nx0), ("yes", req["yes"], yx0)):
+            for hov in (False, True):
+                def draw(dd, ss, name=name, hov=hov):
+                    w, h = bw * ss, bh * ss
+                    r = h / 2
+                    if name == "no":
+                        dd.rounded_rectangle((0, 0, w, h), r, fill=(245, 247, 250, 255 if hov else 235))
+                    else:
+                        dd.rounded_rectangle((0, 0, w, h), r, fill=(*accent, 255 if hov else 28),
+                                             outline=(*accent, 255), width=int(2 * f * ss))
+                spr = self._layer(bw, bh, draw)
+                ImageDraw.Draw(spr).text((bw / 2, bh / 2), label, font=bfont, anchor="mm",
+                                         fill=(20, 22, 29, 255) if (name == "no" or hov) else (*accent, 255))
+                sprites[(name, hov)] = spr
+        req["_ask"] = {"img": img, "sprites": sprites, "accent": accent, "key": (cw, ch, round(f, 3)),
+                       "rects": {"no": (nx0, by0, nx0 + bw, by0 + bh), "yes": (yx0, by0, yx0 + bw, by0 + bh)},
+                       "bar": (x0 + 28 * f, y0 + (ph - 22 - 46 - 16 - 8 - 4 - 6) * f, (ASK_W - 56) * f),
+                       "ph": ph, "card_bottom": rect[3], "f": f}
+
+    def render_ask(self, req, cw, ch, f, now):
+        """확인 카드 한 장면 (남은 시간 막대 + 눌림 상태 포함) → (RGBA 이미지, 버튼 영역들)."""
+        if req.get("_ask") is None or req["_ask"]["key"] != (cw, ch, round(f, 3)):
+            self._ask_build(req, cw, ch, f)
+        a = req["_ask"]
+        img = a["img"].copy()
+        d = ImageDraw.Draw(img, "RGBA")
+        left = max(0.0, req["timeout"] - (now - req["t0"]))
+        frac = left / max(1.0, req["timeout"])
+        bx, by, bwid = a["bar"]
+        d.rounded_rectangle((bx, by, bx + bwid, by + 4 * f), 2 * f, fill=(255, 255, 255, 30))
+        if frac > 0.01:
+            d.rounded_rectangle((bx, by, bx + bwid * frac, by + 4 * f), 2 * f, fill=(*a["accent"], 255))
+        d.text((bx, by + 12 * f), f"{int(left + 0.99)}초 안에 고르지 않으면 자동으로 '아니오' 처리돼요",
+               font=self._font(13, False, f), fill=(150, 158, 172, 255), anchor="lm")
+        for name, rc in a["rects"].items():
+            img.alpha_composite(a["sprites"][(name, req.get("hover") == name)], (int(rc[0]), int(rc[1])))
+        return img, a["rects"]
+
+    def _poll_ask(self, req, rects, origin):
+        """마우스 위치·왼쪽 버튼·Esc를 직접 읽어 버튼 선택을 판단 (창이 포커스를 안 가져가므로)."""
+        pt = POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        x, y = pt.x - origin[0], pt.y - origin[1]
+        hover = None
+        for name, (x0, y0, x1, y1) in rects.items():
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                hover = name
+        req["hover"] = hover
+        vk = 0x02 if user32.GetSystemMetrics(23) else 0x01          # 마우스 버튼을 바꿔 쓰는 경우 대응
+        down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
+        if req["was_down"] is None:                                # 카드가 뜨기 전부터 눌려 있던 클릭은 무시
+            req["was_down"] = down
+            req["esc_was"] = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+            return
+        if down and not req["was_down"]:
+            req["press"] = hover
+        if not down and req["was_down"]:
+            if req["press"] and req["press"] == hover:
+                req["result"] = req["press"]
+            req["press"] = None
+        req["was_down"] = down
+        esc = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+        if esc and not req["esc_was"]:
+            req["result"] = "no"
+        req["esc_was"] = esc
+        if req["result"] is None and time.time() - req["t0"] > req["timeout"]:
+            req["result"] = "timeout"
+
     def _render_toast(self, t, cw, ch, f):
         """결과·안내 카드: 첫 줄은 굵게(핵심), 나머지는 작고 흐리게(자세한 내용). 길어도 잘리지 않게 최대 8줄."""
         head_font, body_font = self._font(18, True, f), self._font(15, False, f)
@@ -569,6 +732,10 @@ class Overlay:
             lvl = 0.0
             last = time.time()
             last_top = 0.0
+            askwin = None
+            ask_vis = 0.0
+            ask_req = None
+            ask_geo = None
             g = None
             geo = {"s": 1.0, "cw": CW, "ch": CH}
             self.available = True
@@ -586,7 +753,8 @@ class Overlay:
                     self.mode = mode = "hidden"
                 if mode in self.VISIBLE_MODES:
                     shown_mode = mode          # 사라지는 동안에도 마지막 모양을 유지
-                want_pill = 1.0 if mode in self.VISIBLE_MODES else 0.0
+                cur_ask = self._ask if (self._ask and self._ask["result"] is None) else None
+                want_pill = 1.0 if (mode in self.VISIBLE_MODES and not cur_ask) else 0.0
                 want_glow = 0.0
                 if self.glow_enabled:
                     # 카드가 떠 있는 동안은 항상 빛이 보임 (듣는 중엔 목소리 크기에 따라 밝기가 살짝 변함)
@@ -654,14 +822,53 @@ class Overlay:
                 elif glow and glow.visible:
                     glow.hide()
 
+                # ---- 확인 카드(예/아니오)
+                if cur_ask is not None:
+                    if ask_req is not cur_ask:                       # 새 질문: 화면 정보를 읽고 창 준비
+                        ask_req = cur_ask
+                        mon2, work2, s2 = monitor_info()
+                        aw = max(2, int(round(CW * s2)) // 2 * 2)
+                        ah = max(2, int(round(CH_ASK * s2)) // 2 * 2)
+                        if askwin is None or (askwin.w, askwin.h) != (aw, ah):
+                            if askwin:
+                                askwin.destroy()
+                            askwin = LayeredWindow(aw, ah, clickable=True)
+                        ask_geo = (mon2, work2, s2, aw, ah)
+                        ask_vis = 0.0
+                if ask_req is not None and askwin is not None and ask_geo:
+                    ask_vis += ((1.0 if cur_ask is not None else 0.0) - ask_vis) * min(1.0, dt * 14)
+                    if cur_ask is None and ask_vis < 0.02:
+                        ask_vis = 0.0
+                    if ask_vis > 0:
+                        mon2, work2, s2, aw, ah = ask_geo
+                        img, rects = self.render_ask(ask_req, aw, ah, aw / CW, now)
+                        pr = np.asarray(img.convert("RGBa"))
+                        askwin.buf[..., 0], askwin.buf[..., 1], askwin.buf[..., 2], askwin.buf[..., 3] = \
+                            pr[..., 2], pr[..., 1], pr[..., 0], pr[..., 3]
+                        a = ask_req["_ask"]
+                        x = mon2[0] + ((mon2[2] - mon2[0]) - aw) // 2
+                        cy = (work2[1] + work2[3]) / 2                 # 카드가 화면(작업 영역) 가운데쯤에 오도록
+                        y = int(cy + a["ph"] * (aw / CW) / 2 + 24 * (aw / CW) - ah) + int((1 - _ease(ask_vis)) * 14 * s2)
+                        askwin.present(x, y, 255 * _ease(ask_vis))
+                        ask_req["_origin"] = (x, y)
+                        if cur_ask is not None and ask_vis > 0.5:
+                            self._poll_ask(cur_ask, rects, (x, y))
+                            if cur_ask["result"] is not None:
+                                cur_ask["ev"].set()
+                    elif askwin.visible:
+                        askwin.hide()
+                        ask_req = None
+
                 if now - last_top > TOPMOST_EVERY:         # 다른 창에 묻히지 않게 주기적으로 맨 위로 (빛 → 카드 순서)
                     last_top = now
                     if glow:
                         glow.raise_top()
                     if pill:
                         pill.raise_top()
+                    if askwin:
+                        askwin.raise_top()               # 확인 카드는 가장 위
 
-                busy = pill_vis > 0 or glow_vis > 0 or want_pill or want_glow
+                busy = pill_vis > 0 or glow_vis > 0 or want_pill or want_glow or ask_vis > 0 or cur_ask is not None
                 spent = time.time() - now
                 period = 1.0 / (GLOW_FPS if glow_vis > 0 else FPS)
                 time.sleep(max(0.005, period - spent) if busy else 0.06)
@@ -677,6 +884,6 @@ class Overlay:
             self.log(f"OVERLAY_ERROR | {type(e).__name__}: {e}")
             self._ready.set()
         finally:
-            for w in (pill, glow):
+            for w in (pill, glow, askwin):
                 if w:
                     w.destroy()
