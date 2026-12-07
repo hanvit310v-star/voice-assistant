@@ -1,0 +1,6 @@
+keyboard
+sounddevice
+SpeechRecognition
+pystray
+Pillow
+numpy

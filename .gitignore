@@ -1,0 +1,10 @@
+# 개인 정보가 들어갈 수 있는 파일은 올리지 않음
+# 내가 말한 내용이 기록되는 로그
+voice_agent.log*
+# 화면 캡처
+screenshots/
+# 내 PC에서 학습한 개인 별칭
+aliases.json
+__pycache__/
+*.pyc
+*.bak
